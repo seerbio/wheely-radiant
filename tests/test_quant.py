@@ -10,6 +10,7 @@ from wheely.mammoth import ConfidenceDataset
 from wheely.mammoth.semantics import NORMALIZED_XIC_AREA, XIC_AREA
 
 from wheely_radiant.quant import quantify_radiant
+from wheely_radiant.quant_interference import quantify_radiant_interference
 
 
 def _fragment_columns(
@@ -127,6 +128,46 @@ def test_quantify_radiant_uses_target_key_by_default(radiant_quant_dataset):
 
     assert quantified.intensity_column == "radiant_intensity"
     assert quantified.get_by_semantics(XIC_AREA) == "radiant_intensity"
+
+
+@pytest.mark.parametrize(
+    "low_quality_intensity, expected_transitions",
+    [(1.0, 2), (100.0, None)],
+)
+def test_interference_backend_filters_low_quality_intensity(
+    radiant_quant_dataset,
+    low_quality_intensity,
+    expected_transitions,
+):
+    data = radiant_quant_dataset.data
+    for idx, low_quality_sample in ((1, "s2"), (2, "s1")):
+        column = f"IntensityFoundMax{idx}"
+        data = data.withColumn(
+            column,
+            fns.when(
+                fns.col("sample") == low_quality_sample,
+                fns.lit(low_quality_intensity),
+            ).otherwise(fns.col(column)),
+        )
+
+    quantified = quantify_radiant_interference(
+        radiant_quant_dataset.with_data(data),
+        sample_column="sample",
+    )
+    rows = {
+        row["sample"]: row.asDict()
+        for row in quantified.data.select(
+            "sample", "radiant_intensity", "radiant_num_refined_transitions"
+        ).collect()
+    }
+
+    if expected_transitions is None:
+        assert rows["s1"]["radiant_intensity"] is None
+        assert rows["s1"]["radiant_num_refined_transitions"] is None
+    else:
+        assert rows["s1"]["radiant_intensity"] == pytest.approx(11.0)
+        assert rows["s1"]["radiant_num_refined_transitions"] == expected_transitions
+        assert rows["s2"]["radiant_intensity"] == pytest.approx(22.0)
 
 
 def test_quantify_radiant_can_ignore_target_key(radiant_quant_dataset):

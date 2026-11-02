@@ -21,6 +21,7 @@ except ImportError:
 
 from .parsers import read_radiant_features
 from .quant import quantify_radiant
+from .quant_interference import quantify_radiant_interference
 
 from .scoring import (
     radiant_scores_default,
