@@ -355,6 +355,7 @@ def read_radiant_spectra(
             c in pass_thru_dset.data.columns for c in pass_thru_dset.columns
         ):
             _logger.info("Using pass-through spectra from Radiant")
+            pass_thru_dset._is_passthrough = True
             return pass_thru_dset
 
     assert (
