@@ -3,6 +3,7 @@
 """
 
 import logging as _logging
+from pathlib import Path as _Path
 import struct as _struct
 from typing import (
     Callable as _Callable,
@@ -108,7 +109,20 @@ def read_radiant_features(
 
     file_paths = [str(p) for p in _listify(location)]
 
-    psms_df = spark.read.parquet(*file_paths)
+    if len(file_paths) > 500:
+        _p0 = _Path(file_paths[0]).parent
+        if (
+            _p0.is_dir()
+            and all(_Path(fp).parent == _p0 for fp in file_paths)
+            and {str(p) for p in _p0.glob("*.radiantDIA")} == set(file_paths)
+        ):
+            psms_df = spark.read.option(
+                "pathGlobFilter", "*.radiantDIA"
+            ).parquet(str(_p0))
+        else:
+            psms_df = spark.read.parquet(*file_paths)
+    else:
+        psms_df = spark.read.parquet(*file_paths)
 
     _logger.debug("Read dataframe with columns: %s", psms_df.columns)
 
