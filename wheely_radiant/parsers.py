@@ -51,6 +51,9 @@ from .scoring import get_scheme as _get_scoring_scheme
 _logger = _logging.getLogger(__name__)
 
 
+_GLOB_CHARS = frozenset("*?[]{}")
+
+
 def _norm_hadoop_uri(hp) -> tuple[str, str, str]:
     u = hp.toUri()
     return (u.getScheme() or "", u.getAuthority() or "", u.getPath() or "")
@@ -63,7 +66,8 @@ def _can_use_directory_glob(
     """
     Return the parent directory URI if Spark's Hadoop filesystem confirms that
     ``file_paths`` exactly equals the flat set of ``*.radiantDIA`` files in a
-    single directory with no subdirectories. Otherwise return ``None``.
+    single directory with no subdirectories and no glob metacharacters.
+    Otherwise return ``None``.
     """
     if not file_paths:
         return None
@@ -73,8 +77,11 @@ def _can_use_directory_glob(
         hpath_cls = jvm.org.apache.hadoop.fs.Path
 
         normalized_paths = []
-        parents = {}
+        parent_key = None
+        parent_hp = None
         for fp in file_paths:
+            if any(ch in fp for ch in _GLOB_CHARS):
+                return None
             hp = hpath_cls(fp)
             if not hp.getName().endswith(".radiantDIA"):
                 return None
@@ -84,13 +91,21 @@ def _can_use_directory_glob(
             fs = hp.getFileSystem(hconf)
             q_hp = fs.makeQualified(hp)
             q_parent = fs.makeQualified(parent)
-            normalized_paths.append(_norm_hadoop_uri(q_hp))
-            parents[_norm_hadoop_uri(q_parent)] = q_parent
+            q_hp_key = _norm_hadoop_uri(q_hp)
+            q_parent_key = _norm_hadoop_uri(q_parent)
+            if any(ch in q_hp_key[2] for ch in _GLOB_CHARS):
+                return None
+            if parent_key is None:
+                parent_key = q_parent_key
+                parent_hp = q_parent
+            elif q_parent_key != parent_key:
+                # Return early once a second parent directory is observed.
+                return None
+            normalized_paths.append(q_hp_key)
 
-        if len(parents) != 1:
+        if parent_hp is None:
             return None
 
-        parent_key, parent_hp = next(iter(parents.items()))
         parent_fs = parent_hp.getFileSystem(hconf)
         statuses = parent_fs.listStatus(parent_hp)
 
@@ -105,7 +120,11 @@ def _can_use_directory_glob(
                 found_files.add(_norm_hadoop_uri(st_path))
 
         if found_files == set(normalized_paths):
-            return f"{parent_key[0]}://{parent_key[1]}{parent_key[2]}" if parent_key[0] else parent_key[2]
+            return (
+                f"{parent_key[0]}://{parent_key[1]}{parent_key[2]}"
+                if parent_key[0]
+                else parent_key[2]
+            )
     except Exception:
         _logger.debug(
             "Falling back to explicit Parquet path list; directory glob check failed",
@@ -129,6 +148,7 @@ def read_radiant_features(
     read_spectra: bool = False,
     use_irt: bool = True,
     use_iim: _Optional[bool] = None,
+    assume_immutable_dir: bool = False,
 ) -> _PsmDataset:
     """
     Read scored PSMs from `.radiantDIA` files.
@@ -172,7 +192,7 @@ def read_radiant_features(
 
     file_paths = [str(p) for p in _listify(location)]
 
-    if len(file_paths) > 500:
+    if assume_immutable_dir and len(file_paths) > 500:
         glob_dir = _can_use_directory_glob(spark, file_paths)
         if glob_dir is not None:
             psms_df = spark.read.option(
