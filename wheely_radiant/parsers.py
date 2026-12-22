@@ -189,11 +189,13 @@ def read_radiant_features(
         ``IIMEmpirical`` when present and otherwise omit ion mobility.
     assume_immutable_dir : bool, optional
         Defaults to ``False``. When ``True`` and more than 500 unique
-        ``.radiantDIA`` file paths reside in a single flat directory with no
-        subdirectories or glob characters/escapes, uses a single
-        ``pathGlobFilter`` directory scan. Callers must ensure directory
-        contents remain unchanged between validation and Spark's file listing;
-        otherwise newly added files may be read unexpectedly.
+        ``.radiantDIA`` file paths form the exact set of all ``.radiantDIA``
+        files in a single flat directory with no subdirectories or glob
+        characters/escapes, uses a single ``pathGlobFilter`` directory scan;
+        if any ``.radiantDIA`` file in that directory is omitted from the
+        requested list, falls back to explicit paths. Callers must ensure
+        directory contents remain unchanged between validation and Spark's
+        file listing; otherwise newly added files may be read unexpectedly.
 
     Returns
     -------

@@ -105,34 +105,58 @@ def test_glob_metacharacters_disable_glob(spark_session, tmp_path: Path):
 
 
 def test_parquet_read_explicit_500_vs_glob_501(spark_session, tmp_path: Path):
+    from unittest.mock import patch
+    from pyspark.sql import DataFrameReader
+
     tmpl = tmp_path / "tmpl.parquet"
     _write_single_radiant_parquet(tmpl, 0)
-    paths_501 = []
-    for i in range(501):
+    paths_500 = []
+    for i in range(500):
         p = tmp_path / f"f_{i:04d}.radiantDIA"
         shutil.copyfile(tmpl, p)
-        paths_501.append(str(p))
+        paths_500.append(str(p))
 
-    ds_500 = read_radiant_features(
-        paths_501[:500],
-        spark=spark_session,
-        scoring="nn",
-        assume_immutable_dir=True,
-    )
-    assert ds_500.data.count() == 500
+    seen_calls = []
+    orig_parquet = DataFrameReader.parquet
 
-    ds_501_explicit = read_radiant_features(
-        paths_501,
-        spark=spark_session,
-        scoring="nn",
-        assume_immutable_dir=False,
-    )
-    ds_501_glob = read_radiant_features(
-        paths_501,
-        spark=spark_session,
-        scoring="nn",
-        assume_immutable_dir=True,
-    )
+    def _spy_parquet(self, *paths):
+        seen_calls.append(paths)
+        return orig_parquet(self, *paths)
+
+    with patch.object(DataFrameReader, "parquet", _spy_parquet):
+        # Test 500 files BEFORE creating file 501 to catch off-by-one cutoffs.
+        ds_500 = read_radiant_features(
+            paths_500,
+            spark=spark_session,
+            scoring="nn",
+            assume_immutable_dir=True,
+        )
+        assert ds_500.data.count() == 500
+        assert len(seen_calls[-1]) == 500
+
+        # Now add the 501st file.
+        p_501 = tmp_path / "f_0500.radiantDIA"
+        shutil.copyfile(tmpl, p_501)
+        paths_501 = [*paths_500, str(p_501)]
+
+        # Opt-out must still pass explicit paths.
+        ds_501_explicit = read_radiant_features(
+            paths_501,
+            spark=spark_session,
+            scoring="nn",
+            assume_immutable_dir=False,
+        )
+        assert len(seen_calls[-1]) == 501
+
+        # Opt-in with exact 501-file flat dir must pass 1 directory path.
+        ds_501_glob = read_radiant_features(
+            paths_501,
+            spark=spark_session,
+            scoring="nn",
+            assume_immutable_dir=True,
+        )
+        assert len(seen_calls[-1]) == 1
+
     explicit_rows = sorted(
         (r["filename"], r["ScanNumber"], r["Mass"])
         for r in ds_501_explicit.data.select(
