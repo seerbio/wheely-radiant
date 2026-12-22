@@ -171,3 +171,24 @@ def test_parquet_read_explicit_500_vs_glob_501(spark_session, tmp_path: Path):
     )
     assert glob_rows == explicit_rows
     assert len(glob_rows) == 501
+
+    # Add a 502nd matching file on disk while requesting only 501 paths:
+    # opt-in must fall back to the 501 explicit paths and omit file 502.
+    p_502 = tmp_path / "f_0501.radiantDIA"
+    _write_single_radiant_parquet(p_502, 501)
+    with patch.object(DataFrameReader, "parquet", _spy_parquet):
+        ds_501_excess = read_radiant_features(
+            paths_501,
+            spark=spark_session,
+            scoring="nn",
+            assume_immutable_dir=True,
+        )
+        assert len(seen_calls[-1]) == 501
+        excess_rows = sorted(
+            (r["filename"], r["ScanNumber"], r["Mass"])
+            for r in ds_501_excess.data.select(
+                "filename", "ScanNumber", "Mass"
+            ).collect()
+        )
+    assert excess_rows == explicit_rows
+    assert all("f_0501.radiantDIA" not in fn for fn, _, _ in excess_rows)
