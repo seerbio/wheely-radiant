@@ -3,12 +3,15 @@
 """
 
 import logging as _logging
+from pathlib import Path as _Path
 import struct as _struct
 from typing import (
     Callable as _Callable,
     Dict as _Dict,
     Iterable as _Iterable,
+    List as _List,
     Optional as _Optional,
+    Tuple as _Tuple,
     Union as _Union,
     cast as _cast,
 )
@@ -50,6 +53,95 @@ from .scoring import get_scheme as _get_scoring_scheme
 _logger = _logging.getLogger(__name__)
 
 
+_GLOB_CHARS = frozenset("*?[]{}")
+
+
+def _norm_hadoop_uri(hp) -> _Tuple[str, str, str]:
+    u = hp.toUri()
+    return (u.getScheme() or "", u.getAuthority() or "", u.getPath() or "")
+
+
+def _can_use_directory_glob(
+    spark: _SparkSession,
+    file_paths: _List[str],
+) -> _Optional[str]:
+    """
+    Return the parent directory URI if Spark's Hadoop filesystem confirms that
+    ``file_paths`` is a duplicate-free list matching the flat set of
+    ``*.radiantDIA`` files in a single directory with no subdirectories and no
+    glob metacharacters or backslash escapes. Otherwise return ``None``.
+    """
+    if not file_paths:
+        return None
+    try:
+        jvm = spark.sparkContext._jvm
+        # Use the reading SparkSession's Hadoop configuration so session-level
+        # overrides (e.g. fs.defaultFS) match spark.read.parquet(...).
+        hconf = spark._jsparkSession.sessionState().newHadoopConf()
+        hpath_cls = jvm.org.apache.hadoop.fs.Path
+
+        seen_paths = set()
+        parent_key = None
+        parent_hp = None
+        for fp in file_paths:
+            if any(ch in fp for ch in _GLOB_CHARS):
+                return None
+            hp = hpath_cls(fp)
+            if not hp.getName().endswith(".radiantDIA"):
+                return None
+            parent = hp.getParent()
+            if parent is None:
+                return None
+            fs = hp.getFileSystem(hconf)
+            q_hp = fs.makeQualified(hp)
+            q_parent = fs.makeQualified(parent)
+            q_hp_key = _norm_hadoop_uri(q_hp)
+            q_parent_key = _norm_hadoop_uri(q_parent)
+            if "\\" in q_hp_key[2] or any(
+                ch in q_hp_key[2] for ch in _GLOB_CHARS
+            ):
+                return None
+            if q_hp_key in seen_paths:
+                # Duplicate explicit file roots can repeat rows in flat reads.
+                return None
+            seen_paths.add(q_hp_key)
+            if parent_key is None:
+                parent_key = q_parent_key
+                parent_hp = q_parent
+            elif q_parent_key != parent_key:
+                # Return early once a second parent directory is observed.
+                return None
+
+        if parent_hp is None:
+            return None
+
+        parent_fs = parent_hp.getFileSystem(hconf)
+        statuses = parent_fs.listStatus(parent_hp)
+
+        found_files = set()
+        for st in statuses:
+            # Spark's pathGlobFilter applies recursively across subdirectories
+            # and skips Parquet part files inside `.radiantDIA` directories.
+            if st.isDirectory():
+                return None
+            st_path = st.getPath()
+            if st_path.getName().endswith(".radiantDIA"):
+                found_files.add(_norm_hadoop_uri(st_path))
+
+        if found_files == seen_paths:
+            return (
+                f"{parent_key[0]}://{parent_key[1]}{parent_key[2]}"
+                if parent_key[0]
+                else parent_key[2]
+            )
+    except Exception:
+        _logger.debug(
+            "Falling back to explicit Parquet path list; directory glob check failed",
+            exc_info=True,
+        )
+    return None
+
+
 def read_radiant_features(
     location,
     spark: _Optional[_SparkSession] = None,
@@ -65,6 +157,7 @@ def read_radiant_features(
     read_spectra: bool = False,
     use_irt: bool = True,
     use_iim: _Optional[bool] = None,
+    assume_immutable_dir: bool = False,
 ) -> _PsmDataset:
     """
     Read scored PSMs from `.radiantDIA` files.
@@ -94,6 +187,15 @@ def read_radiant_features(
         If ``True``, require and use ``IIMEmpirical`` for ion mobility. If
         ``False``, require and use ``IonMobilityFound``. If ``None``, use
         ``IIMEmpirical`` when present and otherwise omit ion mobility.
+    assume_immutable_dir : bool, optional
+        Defaults to ``False``. When ``True`` and more than 500 unique
+        ``.radiantDIA`` file paths form the exact set of all ``.radiantDIA``
+        files in a single flat directory with no subdirectories or glob
+        characters/escapes, uses a single ``pathGlobFilter`` directory scan;
+        if any ``.radiantDIA`` file in that directory is omitted from the
+        requested list, falls back to explicit paths. Callers must ensure
+        directory contents remain unchanged between validation and Spark's
+        file listing; otherwise newly added files may be read unexpectedly.
 
     Returns
     -------
@@ -108,7 +210,16 @@ def read_radiant_features(
 
     file_paths = [str(p) for p in _listify(location)]
 
-    psms_df = spark.read.parquet(*file_paths)
+    if assume_immutable_dir and len(file_paths) > 500:
+        glob_dir = _can_use_directory_glob(spark, file_paths)
+        if glob_dir is not None:
+            psms_df = spark.read.option(
+                "pathGlobFilter", "*.radiantDIA"
+            ).parquet(glob_dir)
+        else:
+            psms_df = spark.read.parquet(*file_paths)
+    else:
+        psms_df = spark.read.parquet(*file_paths)
 
     _logger.debug("Read dataframe with columns: %s", psms_df.columns)
 
@@ -355,6 +466,7 @@ def read_radiant_spectra(
             c in pass_thru_dset.data.columns for c in pass_thru_dset.columns
         ):
             _logger.info("Using pass-through spectra from Radiant")
+            pass_thru_dset._is_passthrough = True
             return pass_thru_dset
 
     assert (
