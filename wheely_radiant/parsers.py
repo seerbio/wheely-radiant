@@ -51,6 +51,69 @@ from .scoring import get_scheme as _get_scoring_scheme
 _logger = _logging.getLogger(__name__)
 
 
+def _norm_hadoop_uri(hp) -> tuple[str, str, str]:
+    u = hp.toUri()
+    return (u.getScheme() or "", u.getAuthority() or "", u.getPath() or "")
+
+
+def _can_use_directory_glob(
+    spark: _SparkSession,
+    file_paths: list[str],
+) -> _Optional[str]:
+    """
+    Return the parent directory URI if Spark's Hadoop filesystem confirms that
+    ``file_paths`` exactly equals the flat set of ``*.radiantDIA`` files in a
+    single directory with no subdirectories. Otherwise return ``None``.
+    """
+    if not file_paths:
+        return None
+    try:
+        jvm = spark.sparkContext._jvm
+        hconf = spark.sparkContext._jsc.hadoopConfiguration()
+        hpath_cls = jvm.org.apache.hadoop.fs.Path
+
+        normalized_paths = []
+        parents = {}
+        for fp in file_paths:
+            hp = hpath_cls(fp)
+            if not hp.getName().endswith(".radiantDIA"):
+                return None
+            parent = hp.getParent()
+            if parent is None:
+                return None
+            fs = hp.getFileSystem(hconf)
+            q_hp = fs.makeQualified(hp)
+            q_parent = fs.makeQualified(parent)
+            normalized_paths.append(_norm_hadoop_uri(q_hp))
+            parents[_norm_hadoop_uri(q_parent)] = q_parent
+
+        if len(parents) != 1:
+            return None
+
+        parent_key, parent_hp = next(iter(parents.items()))
+        parent_fs = parent_hp.getFileSystem(hconf)
+        statuses = parent_fs.listStatus(parent_hp)
+
+        found_files = set()
+        for st in statuses:
+            # Spark's pathGlobFilter applies recursively across subdirectories
+            # and skips Parquet part files inside `.radiantDIA` directories.
+            if st.isDirectory():
+                return None
+            st_path = st.getPath()
+            if st_path.getName().endswith(".radiantDIA"):
+                found_files.add(_norm_hadoop_uri(st_path))
+
+        if found_files == set(normalized_paths):
+            return f"{parent_key[0]}://{parent_key[1]}{parent_key[2]}" if parent_key[0] else parent_key[2]
+    except Exception:
+        _logger.debug(
+            "Falling back to explicit Parquet path list; directory glob check failed",
+            exc_info=True,
+        )
+    return None
+
+
 def read_radiant_features(
     location,
     spark: _Optional[_SparkSession] = None,
@@ -110,15 +173,11 @@ def read_radiant_features(
     file_paths = [str(p) for p in _listify(location)]
 
     if len(file_paths) > 500:
-        _p0 = _Path(file_paths[0]).parent
-        if (
-            _p0.is_dir()
-            and all(_Path(fp).parent == _p0 for fp in file_paths)
-            and {str(p) for p in _p0.glob("*.radiantDIA")} == set(file_paths)
-        ):
+        glob_dir = _can_use_directory_glob(spark, file_paths)
+        if glob_dir is not None:
             psms_df = spark.read.option(
                 "pathGlobFilter", "*.radiantDIA"
-            ).parquet(str(_p0))
+            ).parquet(glob_dir)
         else:
             psms_df = spark.read.parquet(*file_paths)
     else:
