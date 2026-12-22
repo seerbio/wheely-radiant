@@ -1,9 +1,33 @@
 from pathlib import Path
+import shutil
 
-from wheely_radiant.parsers import _can_use_directory_glob
+import pandas as pd
+
+from wheely_radiant.parsers import (
+    _can_use_directory_glob,
+    read_radiant_features,
+)
 
 
-def test_flat_directory_exact_match_and_file_uri(spark_session, tmp_path: Path):
+def _write_single_radiant_parquet(path: Path, idx: int) -> None:
+    df = pd.DataFrame(
+        {
+            "IsDecoy": [False],
+            "Charge": [2],
+            "Mass": [1000.0 + idx],
+            "PeptideStringWithMods": [f"PEPTIDEK{idx}"],
+            "ProteinGroup": ["P1"],
+            "ScanNumber": [idx],
+            "ScanTime": [100.0 + idx],
+            "ClassifierScore": [0.99],
+        }
+    )
+    df.to_parquet(path, index=False)
+
+
+def test_flat_directory_exact_match_and_file_uri(
+    spark_session, tmp_path: Path
+):
     f1 = tmp_path / "a.radiantDIA"
     f2 = tmp_path / "b.radiantDIA"
     f1.write_text("x")
@@ -12,10 +36,28 @@ def test_flat_directory_exact_match_and_file_uri(spark_session, tmp_path: Path):
 
     res = _can_use_directory_glob(spark_session, [str(f1), str(f2)])
     assert res is not None
-    assert res.endswith(str(tmp_path))
+    assert res.endswith(tmp_path.as_posix())
 
-    res_uri = _can_use_directory_glob(spark_session, [f1.as_uri(), f2.as_uri()])
+    res_uri = _can_use_directory_glob(
+        spark_session, [f1.as_uri(), f2.as_uri()]
+    )
     assert res_uri == res
+
+
+def test_duplicate_requested_paths_disable_glob(spark_session, tmp_path: Path):
+    f1 = tmp_path / "a.radiantDIA"
+    f1.write_text("x")
+    assert _can_use_directory_glob(spark_session, [str(f1), str(f1)]) is None
+
+
+def test_backslash_escape_in_filename_disables_glob(
+    spark_session, tmp_path: Path
+):
+    if "\\" not in Path("a\\b").name:
+        return
+    f1 = tmp_path / "a\\b.radiantDIA"
+    f1.write_text("x")
+    assert _can_use_directory_glob(spark_session, [str(f1)]) is None
 
 
 def test_extra_unrequested_file_disables_glob(spark_session, tmp_path: Path):
@@ -60,3 +102,48 @@ def test_glob_metacharacters_disable_glob(spark_session, tmp_path: Path):
     f1.write_text("x")
     f2.write_text("x")
     assert _can_use_directory_glob(spark_session, [str(f1), str(f2)]) is None
+
+
+def test_parquet_read_explicit_500_vs_glob_501(spark_session, tmp_path: Path):
+    tmpl = tmp_path / "tmpl.parquet"
+    _write_single_radiant_parquet(tmpl, 0)
+    paths_501 = []
+    for i in range(501):
+        p = tmp_path / f"f_{i:04d}.radiantDIA"
+        shutil.copyfile(tmpl, p)
+        paths_501.append(str(p))
+
+    ds_500 = read_radiant_features(
+        paths_501[:500],
+        spark=spark_session,
+        scoring="nn",
+        assume_immutable_dir=True,
+    )
+    assert ds_500.data.count() == 500
+
+    ds_501_explicit = read_radiant_features(
+        paths_501,
+        spark=spark_session,
+        scoring="nn",
+        assume_immutable_dir=False,
+    )
+    ds_501_glob = read_radiant_features(
+        paths_501,
+        spark=spark_session,
+        scoring="nn",
+        assume_immutable_dir=True,
+    )
+    explicit_rows = sorted(
+        (r["filename"], r["ScanNumber"], r["Mass"])
+        for r in ds_501_explicit.data.select(
+            "filename", "ScanNumber", "Mass"
+        ).collect()
+    )
+    glob_rows = sorted(
+        (r["filename"], r["ScanNumber"], r["Mass"])
+        for r in ds_501_glob.data.select(
+            "filename", "ScanNumber", "Mass"
+        ).collect()
+    )
+    assert glob_rows == explicit_rows
+    assert len(glob_rows) == 501

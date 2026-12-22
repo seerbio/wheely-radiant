@@ -9,7 +9,9 @@ from typing import (
     Callable as _Callable,
     Dict as _Dict,
     Iterable as _Iterable,
+    List as _List,
     Optional as _Optional,
+    Tuple as _Tuple,
     Union as _Union,
     cast as _cast,
 )
@@ -54,29 +56,31 @@ _logger = _logging.getLogger(__name__)
 _GLOB_CHARS = frozenset("*?[]{}")
 
 
-def _norm_hadoop_uri(hp) -> tuple[str, str, str]:
+def _norm_hadoop_uri(hp) -> _Tuple[str, str, str]:
     u = hp.toUri()
     return (u.getScheme() or "", u.getAuthority() or "", u.getPath() or "")
 
 
 def _can_use_directory_glob(
     spark: _SparkSession,
-    file_paths: list[str],
+    file_paths: _List[str],
 ) -> _Optional[str]:
     """
     Return the parent directory URI if Spark's Hadoop filesystem confirms that
-    ``file_paths`` exactly equals the flat set of ``*.radiantDIA`` files in a
-    single directory with no subdirectories and no glob metacharacters.
-    Otherwise return ``None``.
+    ``file_paths`` is a duplicate-free list matching the flat set of
+    ``*.radiantDIA`` files in a single directory with no subdirectories and no
+    glob metacharacters or backslash escapes. Otherwise return ``None``.
     """
     if not file_paths:
         return None
     try:
         jvm = spark.sparkContext._jvm
-        hconf = spark.sparkContext._jsc.hadoopConfiguration()
+        # Use the reading SparkSession's Hadoop configuration so session-level
+        # overrides (e.g. fs.defaultFS) match spark.read.parquet(...).
+        hconf = spark._jsparkSession.sessionState().newHadoopConf()
         hpath_cls = jvm.org.apache.hadoop.fs.Path
 
-        normalized_paths = []
+        seen_paths = set()
         parent_key = None
         parent_hp = None
         for fp in file_paths:
@@ -93,15 +97,20 @@ def _can_use_directory_glob(
             q_parent = fs.makeQualified(parent)
             q_hp_key = _norm_hadoop_uri(q_hp)
             q_parent_key = _norm_hadoop_uri(q_parent)
-            if any(ch in q_hp_key[2] for ch in _GLOB_CHARS):
+            if "\\" in q_hp_key[2] or any(
+                ch in q_hp_key[2] for ch in _GLOB_CHARS
+            ):
                 return None
+            if q_hp_key in seen_paths:
+                # Duplicate explicit file roots can repeat rows in flat reads.
+                return None
+            seen_paths.add(q_hp_key)
             if parent_key is None:
                 parent_key = q_parent_key
                 parent_hp = q_parent
             elif q_parent_key != parent_key:
                 # Return early once a second parent directory is observed.
                 return None
-            normalized_paths.append(q_hp_key)
 
         if parent_hp is None:
             return None
@@ -119,7 +128,7 @@ def _can_use_directory_glob(
             if st_path.getName().endswith(".radiantDIA"):
                 found_files.add(_norm_hadoop_uri(st_path))
 
-        if found_files == set(normalized_paths):
+        if found_files == seen_paths:
             return (
                 f"{parent_key[0]}://{parent_key[1]}{parent_key[2]}"
                 if parent_key[0]
@@ -178,6 +187,13 @@ def read_radiant_features(
         If ``True``, require and use ``IIMEmpirical`` for ion mobility. If
         ``False``, require and use ``IonMobilityFound``. If ``None``, use
         ``IIMEmpirical`` when present and otherwise omit ion mobility.
+    assume_immutable_dir : bool, optional
+        Defaults to ``False``. When ``True`` and more than 500 unique
+        ``.radiantDIA`` file paths reside in a single flat directory with no
+        subdirectories or glob characters/escapes, uses a single
+        ``pathGlobFilter`` directory scan. Callers must ensure directory
+        contents remain unchanged between validation and Spark's file listing;
+        otherwise newly added files may be read unexpectedly.
 
     Returns
     -------
